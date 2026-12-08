@@ -77,3 +77,7 @@ New to this? The [**guided setup**](docs/getting-started.md) probes each torrent
 ## License
 
 [GNU GPL v3.0](LICENSE) (GPL-3.0-only). Provided as-is, without warranty. Seedforger derives from [sergiye/RatioMaster](https://github.com/sergiye/RatioMaster), whose code was published under GPL-3.0, and from [RatioMaster.NET](https://github.com/NikolayIT/RatioMaster.NET) (MIT, GPL-compatible). Lineage, dates and upstream copyrights: [NOTICE](NOTICE).
+
+---
+
+<p align="center">If this project is useful to you, you can buy me a coffee :)<br><br><a href="https://ko-fi.com/guillainrdcde"><img src="https://ko-fi.com/img/githubbutton_sm.svg" alt="Support me on Ko-fi"></a></p>
