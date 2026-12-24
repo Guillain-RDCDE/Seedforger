@@ -2,11 +2,15 @@ using System;
 using System.Collections.ObjectModel;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
+using System.Linq;
 using System.Security.Cryptography;
 
 namespace Seedforger.BitTorrent {
   internal class Torrent {
     // if the torrent is multiple files, an array of them
+
+    // The longest path Windows can hold; the other systems stop well before.
+    internal const int MaxPathChars = 32767;
 
     private string localTorrentFile = string.Empty; // path of the local torrent file
 
@@ -14,7 +18,7 @@ namespace Seedforger.BitTorrent {
 
     private Piece[]? pieceArray; // an array of the torrent pieces (null for a virtual torrent)
 
-    private byte[]? infohash; // a hash of the pieces
+    private byte[]? infohash; // SHA-1 of the "info" bytes exactly as they stand in the file
 
     private int pieces; // number of pieces the file is made up of
 
@@ -64,8 +68,7 @@ namespace Seedforger.BitTorrent {
     internal byte[] InfoHash {
       get {
         if (overrideHash != null) return overrideHash;
-        using var sha = SHA1.Create();
-        return sha.ComputeHash(Data["info"].Encode());
+        return infohash ?? SHA1.HashData(Data["info"].Encode());
       }
     }
 
@@ -91,6 +94,7 @@ namespace Seedforger.BitTorrent {
       set {
         if (Data.Contains("info") == false) Data.Add("info", new ValueDictionary());
         ((ValueDictionary) Data["info"]).SetStringValue("name", value);
+        infohash = null; // the file's own bytes no longer describe this torrent
       }
     }
 
@@ -118,11 +122,10 @@ namespace Seedforger.BitTorrent {
     internal System.Collections.Generic.IReadOnlyList<string> AnnounceList {
       get {
         var list = new System.Collections.Generic.List<string>();
+        var seen = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
         void Add(string? u) {
           u = (u ?? string.Empty).Trim();
-          if (u.Length == 0) return;
-          foreach (var e in list) if (string.Equals(e, u, StringComparison.OrdinalIgnoreCase)) return;
-          list.Add(u);
+          if (u.Length > 0 && seen.Add(u)) list.Add(u);
         }
 
         if (Data != null && Data.Contains("announce")) Add(BEncode.String(Data["announce"]));
@@ -154,29 +157,21 @@ namespace Seedforger.BitTorrent {
       var hasOpened = false;
       localTorrentFile = localFilename;
       Data = new ValueDictionary(); // clear any old data
-      FileStream? fs = null;
-      BinaryReader? r = null;
 
       try {
-        fs = File.OpenRead(localFilename);
-        r = new BinaryReader(fs);
+        byte[] file;
+        using (var fs = File.OpenRead(localFilename)) file = BoundedRead.ToEnd(fs, BEncode.MaxTorrentBytes);
 
         // Parse the BEncode .torrent file
-        Data = (ValueDictionary) BEncode.Parse(r.BaseStream);
+        Data = BEncode.Parse(file) as ValueDictionary ?? throw new TorrentException("This is not a .torrent file.");
 
         // Check the torrent for its form, initialize this object
-        LoadTorrent();
+        LoadTorrent(file);
 
         hasOpened = true;
-        r.Close();
-        fs.Close();
       }
       catch (IOException) {
         hasOpened = false;
-      }
-      finally {
-        if (r != null) r.Close();
-        if (fs != null) fs.Close();
       }
 
       return hasOpened;
@@ -208,17 +203,22 @@ namespace Seedforger.BitTorrent {
       }
     }
 
-    private void LoadTorrent() {
+    /// <summary>A field the torrent cannot do without, of the type it must have.</summary>
+    private static T Require<T>(ValueDictionary d, string key) where T : class, IBEncodeValue =>
+      d.Contains(key) && d[key] is T value ? value : throw new IncompleteTorrentData($"\"{key}\" is missing or is not what it should be");
+
+    private void LoadTorrent(byte[] file) {
       if (Data.Contains("announce") == false) throw new IncompleteTorrentData("No tracker URL");
 
       if (Data.Contains("info") == false) throw new IncompleteTorrentData("No internal torrent information");
 
-      var info = (ValueDictionary) Data["info"];
-      pieceLength = ((ValueNumber) info["piece length"]).Integer;
+      var info = Require<ValueDictionary>(Data, "info");
+      pieceLength = Require<ValueNumber>(info, "piece length").Integer;
+      if (pieceLength <= 0) throw new IncompleteTorrentData("The piece length must be positive");
 
       if (info.Contains("pieces") == false) throw new IncompleteTorrentData("No piece hash data");
 
-      var pieces = (ValueString) info["pieces"];
+      var pieces = Require<ValueString>(info, "pieces");
 
       if (pieces.Length % 20 != 0) throw new IncompleteTorrentData("Missing or damaged piece hash codes");
 
@@ -235,34 +235,33 @@ namespace Seedforger.BitTorrent {
       // Determine what files are in the torrent
       if (SingleFile) ParseSingleFile();
       else ParseMultipleFiles();
-      infohash = InfoHash;
+
+      // Hashed as read, never re-encoded: whatever the key order, the text encoding or the
+      // number formatting, this is the hash every other client computes.
+      infohash = SHA1.HashData(file.AsSpan(info.Source));
     }
 
     private void ParseSingleFile() {
-      var info = (ValueDictionary) Data["info"];
-      totalLength = (ulong) ((ValueNumber) info["length"]).Integer;
-      var f = new TorrentFile(((ValueNumber) info["length"]).Integer, ((ValueString) info["name"]).String);
-      PhysicalFiles.Add(f);
+      AddFile(Require<ValueNumber>(Info, "length").Integer, Require<ValueString>(Info, "name").String);
     }
 
     private void ParseMultipleFiles() {
-      var info = (ValueDictionary) Data["info"];
-      var files = (ValueList) info["files"];
       PhysicalFiles = new Collection<TorrentFile>();
-      foreach (ValueDictionary o in files) {
-        var components = (ValueList) o["path"];
-        var first = true;
-        var path = "";
-        foreach (ValueString vs in components) {
-          if (!first) path += "/";
-          first = false;
-          path += vs.String;
-        }
-
-        totalLength += (ulong) ((ValueNumber) o["length"]).Integer;
-        var f = new TorrentFile(((ValueNumber) o["length"]).Integer, path);
-        PhysicalFiles.Add(f);
+      foreach (var entry in Require<ValueList>(Info, "files").Values) {
+        var file = entry as ValueDictionary ?? throw new IncompleteTorrentData("Damaged file list");
+        var components = Require<ValueList>(file, "path").Values
+          .Select(c => (c as ValueString ?? throw new IncompleteTorrentData("Damaged file path")).String);
+        AddFile(Require<ValueNumber>(file, "length").Integer, string.Join("/", components));
       }
+    }
+
+    private void AddFile(long length, string path) {
+      // The engine counts in signed 64-bit numbers.
+      if (length < 0 || length > long.MaxValue - (long) totalLength) throw new IncompleteTorrentData("Impossible file size");
+      totalLength += (ulong) length;
+      if (path.Length == 0 || path.Contains('\0')) throw new IncompleteTorrentData("Unusable file name");
+      if (path.Length > MaxPathChars) throw new IncompleteTorrentData($"A file path of {path.Length} characters");
+      PhysicalFiles.Add(new TorrentFile(length, path));
     }
   }
 }

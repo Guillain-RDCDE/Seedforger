@@ -29,6 +29,8 @@ namespace Seedforger {
   internal sealed class SeedEngine : IDisposable {
 
     private const int DefaultIntervalSeconds = 1800;
+    // A Timer throws past 2^32 ms (49.7 days); this leaves room for the 12% jitter.
+    private const int MaxIntervalSeconds = 43 * 86400;
     private const int HistoryLength = 3600;      // one sample per second, one hour
     private const int MinPort = 1025, MaxPort = 65535;
 
@@ -167,11 +169,12 @@ namespace Seedforger {
       => finishedPercent < 100 && left <= 0 && !alreadySent;
 
     /// <summary>The re-announce base interval: never below the tracker's interval,
-    /// and never below its <c>min interval</c> when it sent one (a floor of 1s).</summary>
+    /// and never below its <c>min interval</c> when it sent one (a floor of 1s). An
+    /// absurd value is cut down to what a timer can wait for.</summary>
     internal static int AnnounceBaseInterval(int interval, int minInterval) {
       var b = Math.Max(1, interval);
       if (minInterval > 0) b = Math.Max(b, minInterval);
-      return b;
+      return Math.Min(b, MaxIntervalSeconds);
     }
 
     // ---- real seed ----

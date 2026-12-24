@@ -1,5 +1,7 @@
+using System;
 using System.Diagnostics.CodeAnalysis;
 using System.Text;
+using System.Text.Unicode;
 
 namespace Seedforger {
 
@@ -27,5 +29,10 @@ namespace Seedforger {
     internal static Encoding Win1252 {
       get { Register(); return win1252; }
     }
+
+    /// <summary>Text of unknown encoding: UTF-8, which nearly everything uses, or
+    /// Windows-1252 when the bytes are not valid UTF-8.</summary>
+    internal static string Decode(ReadOnlySpan<byte> bytes) =>
+      Utf8.IsValid(bytes) ? Encoding.UTF8.GetString(bytes) : Win1252.GetString(bytes);
   }
 }

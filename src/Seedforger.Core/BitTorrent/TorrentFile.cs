@@ -1,18 +1,16 @@
-using System.IO;
-
 namespace Seedforger.BitTorrent {
+  /// <summary>A file as the torrent describes it. The path is never handed to the system
+  /// here: what it accepts differs between Windows, Linux and macOS.</summary>
   internal class TorrentFile {
-    private readonly FileInfo fileInfo;
-
-    internal TorrentFile(long len, string path) // : this()
-    {
-      fileInfo = new FileInfo(path);
+    internal TorrentFile(long length, string path) {
+      Length = length;
+      Path = path;
     }
 
-    internal long Length => fileInfo.Length;
+    internal long Length { get; }
 
-    internal string Path => fileInfo.FullName;
+    internal string Path { get; }
 
-    internal string Name => fileInfo.Name;
+    internal string Name => Path[(Path.LastIndexOf('/') + 1)..];
   }
 }

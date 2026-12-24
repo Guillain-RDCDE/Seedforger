@@ -21,6 +21,7 @@ namespace Seedforger {
 
     private const int MaxRedirects = 3;
     private const int ConnectAttempts = 3;
+    private const int MaxLoggedChars = 4096;
     internal const int TimeoutMs = 30_000;
 
     /// <summary>Windows-1252: the encoding real clients use for raw announce bytes.</summary>
@@ -47,22 +48,34 @@ namespace Seedforger {
       if (raw.Length == 0) { log?.Invoke("Error: the tracker response is empty."); return null; }
 
       TrackerResponse response;
-      using (var ms = new MemoryStream(raw)) response = new TrackerResponse(ms);
+      try {
+        using var ms = new MemoryStream(raw);
+        response = new TrackerResponse(ms);
+      }
+      catch (InvalidDataException ex) {
+        log?.Invoke("*** Malformed tracker response: " + ex.Message);
+        return null;
+      }
 
       if (response.doRedirect) {
         if (redirectsLeft <= 0 || string.IsNullOrEmpty(response.RedirectionURL)) {
           log?.Invoke("Too many redirects — giving up.");
           return null;
         }
+        if (!Uri.TryCreate(response.RedirectionURL, UriKind.Absolute, out var target)
+            || (target.Scheme != Uri.UriSchemeHttp && target.Scheme != Uri.UriSchemeHttps)) {
+          log?.Invoke("The tracker redirects to an unusable address: " + response.RedirectionURL);
+          return null;
+        }
         log?.Invoke("Redirected to " + response.RedirectionURL);
-        return Fetch(new Uri(response.RedirectionURL), client, proxy, log, redirectsLeft - 1);
+        return Fetch(target, client, proxy, log, redirectsLeft - 1);
       }
 
       log?.Invoke("======== Tracker Response ========");
       log?.Invoke(response.Headers);
       if (response.Dict == null) {
-        log?.Invoke("*** Failed to decode tracker response:");
-        log?.Invoke(response.Body);
+        log?.Invoke("*** Failed to decode tracker response: " + response.Error);
+        log?.Invoke(response.Body.Length <= MaxLoggedChars ? response.Body : response.Body[..MaxLoggedChars] + "…");
       }
       return response;
     }
@@ -101,9 +114,10 @@ namespace Seedforger {
           var bytes = WireEncoding.GetBytes(rawRequest);
           stream.Write(bytes, 0, bytes.Length);
           stream.Flush();
-          return ReadToEnd(stream);
+          return BoundedRead.ToEnd(stream, TrackerResponse.MaxBytes, TimeSpan.FromMilliseconds(2.0 * timeoutMs));
         }
-        catch (Exception ex) {
+        // InvalidDataException: the tracker did answer, but without end. Asking again would not help.
+        catch (Exception ex) when (ex is not InvalidDataException) {
           last = ex;
           log?.Invoke($"Connection attempt {attempt}/{ConnectAttempts} failed: {ex.Message}");
         }
@@ -112,14 +126,6 @@ namespace Seedforger {
         }
       }
       throw new IOException($"Could not reach {host}:{port} after {ConnectAttempts} attempts.", last);
-    }
-
-    private static byte[] ReadToEnd(Stream stream) {
-      var buffer = new byte[32 * 1024];
-      using var ms = new MemoryStream();
-      int n;
-      while ((n = stream.Read(buffer, 0, buffer.Length)) > 0) ms.Write(buffer, 0, n);
-      return ms.ToArray();
     }
   }
 }

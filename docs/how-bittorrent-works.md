@@ -57,7 +57,8 @@ Rules that matter:
 
 Seedforger ships a small bencode parser/encoder in
 [`Seedforger.Core/BitTorrent/BEncode.cs`](../src/Seedforger.Core/BitTorrent/BEncode.cs); it's
-what reads a `.torrent` and decodes tracker replies.
+what reads a `.torrent` and decodes tracker replies. Both come from strangers, so the
+parser bounds lengths, nesting and size, and a malformed input ends in an error.
 
 ---
 
@@ -116,7 +117,8 @@ structure; hybrid torrents carry both a v1 and v2 infohash. Most of the ecosyste
 today is still v1/SHA-1.
 
 Seedforger computes the v1 infohash in
-[`Seedforger.Core/BitTorrent/Torrent.cs`](../src/Seedforger.Core/BitTorrent/Torrent.cs) (`InfoHash`),
+[`Seedforger.Core/BitTorrent/Torrent.cs`](../src/Seedforger.Core/BitTorrent/Torrent.cs) (`InfoHash`)
+from the `info` bytes exactly as they stand in the file, never re-encoded,
 and for magnet links takes the hash **directly** since there is no `info` dict to
 hash (see §10 and `Torrent.SetVirtual`).
 

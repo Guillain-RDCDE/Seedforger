@@ -145,8 +145,7 @@ namespace Seedforger {
 
     /// <summary>Parses a raw bencoded announce body (no HTTP framing).</summary>
     internal static Result ParseBody(byte[] bencoded) {
-      using var ms = new MemoryStream(bencoded);
-      var dict = BEncode.Parse(ms) as ValueDictionary;
+      var dict = BEncode.Parse(bencoded) as ValueDictionary;
       return FromDict(dict);
     }
 

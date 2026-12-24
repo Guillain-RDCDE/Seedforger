@@ -1,14 +1,13 @@
 using System;
 using System.Collections;
 using System.Collections.ObjectModel;
+using System.Globalization;
 using System.IO;
 using System.Text;
 
 namespace Seedforger.BitTorrent {
   internal interface IBEncodeValue {
     byte[] Encode();
-
-    void Parse(Stream p);
   }
 
   internal class TorrentException : Exception {
@@ -45,15 +44,6 @@ namespace Seedforger.BitTorrent {
 
     internal ValueList() {
       values = new Collection<IBEncodeValue>();
-    }
-
-    public void Parse(Stream s) {
-      var current = (byte) s.ReadByte();
-      while ((char) current != 'e') {
-        var value = BEncode.Parse(s, current);
-        values.Add(value);
-        current = (byte) s.ReadByte();
-      }
     }
 
     internal void Add(IBEncodeValue value) {
@@ -95,60 +85,39 @@ namespace Seedforger.BitTorrent {
   }
 
   internal class ValueString : IBEncodeValue {
-    // Empty until Parse (or the String setter) fills them in.
-    private string v = "";
+    // Decoded on first use: most strings are raw bytes (piece hashes, compact peers).
+    private string? v;
 
-    internal int Length => v.Length;
+    /// <summary>Length in bytes, as in the bencoded form.</summary>
+    internal int Length => Bytes.Length;
 
-    internal byte[] Bytes { get; private set; } = Array.Empty<byte>();
+    internal byte[] Bytes { get; private set; }
 
+    /// <summary>The bytes read as text: UTF-8, or Windows-1252 when they are not valid UTF-8.</summary>
     internal string String {
-      get => v;
+      get => v ??= Encodings.Decode(Bytes);
 
       set {
         v = value;
-        Bytes = Encoding.GetEncoding(1252).GetBytes(v);
+        Bytes = Encoding.UTF8.GetBytes(value);
       }
     }
 
     public byte[] Encode() {
-      var prefix = v.Length + ":";
-      var tempBytes = Encoding.GetEncoding(1252).GetBytes(prefix);
-
-      var newBytes = new Byte[prefix.Length + Bytes.Length];
-      for (var i = 0; i < prefix.Length; i++) newBytes[i] = tempBytes[i];
-      for (var i = 0; i < Bytes.Length; i++) newBytes[i + prefix.Length] = Bytes[i];
+      var prefix = Encoding.ASCII.GetBytes(Bytes.Length + ":");
+      var newBytes = new byte[prefix.Length + Bytes.Length];
+      prefix.CopyTo(newBytes, 0);
+      Bytes.CopyTo(newBytes, prefix.Length);
       return newBytes;
     }
 
     internal ValueString(string StringValue) {
-      String = StringValue;
+      v = StringValue;
+      Bytes = Encoding.UTF8.GetBytes(StringValue);
     }
 
-    internal ValueString() {
-    }
-
-    public void Parse(Stream s) {
-      throw new TorrentException(
-        "Parse method not supported, the " + "first byte must be passed into the " + "string parse routine.");
-    }
-
-    public void Parse(Stream s, byte firstByte) {
-      var q = ((char) firstByte).ToString();
-      if (!Char.IsNumber(q[0])) throw new TorrentException("\"" + q + "\" is not a string length number.");
-
-      var current = (char) s.ReadByte();
-      while (current != ':') {
-        q += current.ToString();
-        current = (char) s.ReadByte();
-      }
-
-      var length = Int32.Parse(q);
-      Bytes = new Byte[length];
-      // A stream may hand back fewer bytes than asked; keep reading until the string is
-      // complete. A truncated file still leaves the tail zeroed, as it always did.
-      s.ReadAtLeast(Bytes, length, throwOnEndOfStream: false);
-      v = Encoding.GetEncoding(1252).GetString(Bytes); // store string also
+    internal ValueString(byte[] bytes) {
+      Bytes = bytes;
     }
   }
 
@@ -185,30 +154,29 @@ namespace Seedforger.BitTorrent {
       v = number.ToString();
       String = v;
     }
-
-    internal ValueNumber() {
-    }
-
-    public void Parse(Stream s) {
-      var buffer = String.Empty;
-      var current = (char) s.ReadByte();
-      while (current != 'e') // discard when end of integer
-      {
-        buffer += current.ToString();
-        current = (char) s.ReadByte();
-      }
-
-      String = Int64.Parse(buffer).ToString();
-    }
   }
 
-  internal class BEncode {
-    internal BEncode() {
-    }
+  /// <summary>
+  /// The bencode reader. Everything it reads comes from a tracker or a file somebody
+  /// else made, so nothing in it is trusted: a length is checked against the bytes
+  /// really there before anything is allocated, nesting and the number of values are
+  /// bounded, and any malformed input ends in a <see cref="TorrentException"/>.
+  /// </summary>
+  internal static class BEncode {
 
-    internal static IBEncodeValue Parse(Stream d) {
-      return Parse(d, (byte) d.ReadByte());
-    }
+    /// <summary>Largest .torrent accepted.</summary>
+    internal const int MaxTorrentBytes = 64 * 1024 * 1024;
+
+    // Real files nest a handful of levels; a v2 "file tree" adds one per folder.
+    internal const int MaxDepth = 100;
+
+    // A value costs far more memory than the two bytes it can take in the input.
+    internal const int MaxValues = 3_000_000;
+
+    /// <summary>Reads the first value of <paramref name="d"/>; what follows it is ignored.</summary>
+    internal static IBEncodeValue Parse(Stream d) => Parse(BoundedRead.ToEnd(d, MaxTorrentBytes));
+
+    internal static IBEncodeValue Parse(byte[] data, int maxValues = MaxValues) => new Reader(data, maxValues).ReadValue(0);
 
     internal static string? String(IBEncodeValue? v) {
       if (v is ValueString) return ((ValueString) v).String;
@@ -216,18 +184,81 @@ namespace Seedforger.BitTorrent {
       else return null;
     }
 
-    internal static IBEncodeValue Parse(Stream d, byte firstByte) {
-      IBEncodeValue v;
-      var first = (char) firstByte;
+    private sealed class Reader {
+      private readonly byte[] data;
+      private int position;
+      private int valuesLeft;
 
-      // 
-      if (first == 'd') v = new ValueDictionary();
-      else if (first == 'l') v = new ValueList();
-      else if (first == 'i') v = new ValueNumber();
-      else v = new ValueString();
-      if (v is ValueString) ((ValueString) v).Parse(d, (byte) first);
-      else v.Parse(d);
-      return v;
+      internal Reader(byte[] data, int maxValues) {
+        this.data = data;
+        valuesLeft = maxValues;
+      }
+
+      internal IBEncodeValue ReadValue(int depth) {
+        if (--valuesLeft < 0) throw Malformed("too many values");
+        switch (Peek()) {
+          case (byte) 'd': return ReadDictionary(depth);
+          case (byte) 'l': return ReadList(depth);
+          case (byte) 'i': return ReadNumber();
+          default: return new ValueString(ReadBytes());
+        }
+      }
+
+      private ValueDictionary ReadDictionary(int depth) {
+        if (depth >= MaxDepth) throw Malformed("nested too deeply");
+        var start = position++;
+        var dictionary = new ValueDictionary();
+        while (Peek() != 'e') {
+          var key = ValueDictionary.KeyEncoding.GetString(ReadBytes());
+          dictionary[key] = ReadValue(depth + 1); // a repeated key: the last one wins
+        }
+
+        position++;
+        dictionary.Source = start..position;
+        return dictionary;
+      }
+
+      private ValueList ReadList(int depth) {
+        if (depth >= MaxDepth) throw Malformed("nested too deeply");
+        position++;
+        var list = new ValueList();
+        while (Peek() != 'e') list.Add(ReadValue(depth + 1));
+        position++;
+        return list;
+      }
+
+      private ValueNumber ReadNumber() {
+        var start = ++position;
+        if (Peek() == '-') position++;
+        var digits = position;
+        while (char.IsAsciiDigit((char) Peek())) position++;
+        if (Peek() != 'e' || position == digits) throw Malformed("not an integer");
+        if (!long.TryParse(data.AsSpan(start, position - start), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var number))
+          throw Malformed("integer out of range");
+        position++;
+        return new ValueNumber(number);
+      }
+
+      private byte[] ReadBytes() {
+        if (!char.IsAsciiDigit((char) Peek())) throw Malformed("a value or a string length was expected");
+        long length = 0;
+        for (; char.IsAsciiDigit((char) Peek()); position++) {
+          length = length * 10 + (data[position] - '0');
+          if (length > int.MaxValue) throw Malformed("string length out of range");
+        }
+
+        if (Peek() != ':') throw Malformed("a string length must end with ':'");
+        position++;
+        var left = data.Length - position;
+        if (length > left) throw Malformed($"a string of {length} bytes is announced but only {left} are left");
+        var bytes = data.AsSpan(position, (int) length).ToArray();
+        position += (int) length;
+        return bytes;
+      }
+
+      private byte Peek() => position < data.Length ? data[position] : throw Malformed("the data ends too early");
+
+      private TorrentException Malformed(string why) => new TorrentException($"Malformed bencoded data at byte {position}: {why}.");
     }
   }
 }

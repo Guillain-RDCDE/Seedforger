@@ -1,10 +1,17 @@
+using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
-using System.IO;
+using System.Text;
 
 namespace Seedforger.BitTorrent {
   internal class ValueDictionary : IBEncodeValue {
+    // Keys are bytes, not text: one char per byte, so no two keys can ever merge.
+    internal static readonly Encoding KeyEncoding = Encoding.Latin1;
+
+    /// <summary>Where this dictionary stood in the bytes it was parsed from.</summary>
+    internal Range Source { get; set; }
+
     internal ValueDictionary() {
       dict = new Dictionary<string, IBEncodeValue>();
     }
@@ -26,7 +33,7 @@ namespace Seedforger.BitTorrent {
       }
 
       foreach (string text2 in list1) {
-        var text3 = new ValueString(text2);
+        var text3 = new ValueString(KeyEncoding.GetBytes(text2));
         foreach (var num1 in text3.Encode()) {
           collection1.Add(num1);
         }
@@ -40,24 +47,6 @@ namespace Seedforger.BitTorrent {
       var buffer1 = new byte[collection1.Count];
       collection1.CopyTo(buffer1, 0);
       return buffer1;
-    }
-
-    public void Parse(Stream s) {
-      for (var num1 = (byte) s.ReadByte(); num1 != 0x65; num1 = (byte) s.ReadByte()) {
-        if (!char.IsNumber((char) num1)) {
-          throw new TorrentException("Key expected to be a string.");
-        }
-
-        var text1 = new ValueString();
-        text1.Parse(s, num1);
-        var value1 = BEncode.Parse(s);
-        if (dict.ContainsKey(text1.String)) {
-          dict[text1.String] = value1;
-        }
-        else {
-          dict.Add(text1.String, value1);
-        }
-      }
     }
 
     internal void Remove(string key) {

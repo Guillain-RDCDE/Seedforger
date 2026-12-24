@@ -43,7 +43,7 @@ namespace Seedforger {
         var resp = TrackerTransport.Fetch(new Uri(Announce.BuildUrl(P("&event=started"))), client, proxy, log);
         if (resp == null) { probe.Error = "No usable answer from the tracker (see the log)."; return probe; }
         probe.GotResponse = true;
-        if (resp.Dict == null) { probe.Error = "The tracker's answer could not be decoded."; return probe; }
+        if (resp.Dict == null) { probe.Error = "The tracker's answer could not be decoded: " + resp.Error; return probe; }
 
         var r = Announce.FromDict(resp.Dict);
         probe.Seeders = r.Seeders;
